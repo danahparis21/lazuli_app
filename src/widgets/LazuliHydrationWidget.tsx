@@ -16,8 +16,8 @@ const DEFAULT_PROPS: LazuliWidgetProps = {
   bottleName: 'My Lazuli',
   currentIntake: 1200,
   dailyGoal: 2400,
-  bottleRemaining: 450,
-  bottleCapacity: 750,
+  bottleRemaining: 350,
+  bottleCapacity: 500,
 };
 
 function LazuliWidgetLayout(props: LazuliWidgetProps, _env: WidgetEnvironment) {

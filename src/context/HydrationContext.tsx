@@ -1,8 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 
 const STORAGE_ONBOARDING_KEY = '@lazuli_onboarding_done';
 const STORAGE_BOTTLE_NAME_KEY = '@lazuli_bottle_name';
+const STORAGE_SMART_PROFILE_KEY = '@lazuli_smart_profile';
 
 import {
   deleteTodaySips,
@@ -11,18 +12,28 @@ import {
   syncProfile,
 } from '@/utils/api';
 import {
+  ActivityLevel,
+  BiologicalSex,
+  calculateRecommendedGoal,
+  ClimateType,
+  evaluateHydrationStatus,
+  HealthCondition,
+  HydrationEvaluation,
+} from '@/utils/hydrationAdvisor';
+import {
   cancelHydrationReminders,
   scheduleHydrationReminders,
 } from '@/utils/notifications';
+import { fetchLocalWeather } from '@/utils/weather';
 import { updateLazuliHomeWidget } from '@/widgets/LazuliHydrationWidget';
 
-export type ActivityLevel = 'light' | 'moderate' | 'active';
-export type HealthCondition = 'none' | 'kidney' | 'heart' | 'diabetes' | 'pregnant';
+export type { ActivityLevel, BiologicalSex, ClimateType, HealthCondition };
 
 export interface DrinkRecord {
   id: string;
   amountMl: number;
   timeLabel: string;
+  timestamp?: number;
   tempC: number;
   tempLabel: string;
   tempColor: string;
@@ -56,16 +67,35 @@ interface HydrationContextValue {
   nextReminder: string;
   heightCm: string;
   weightKg: string;
+  age: string;
+  sex: BiologicalSex;
+  climate: ClimateType;
+  providerLimitMl: string;
   activityLevel: ActivityLevel;
   healthCondition: HealthCondition;
+  recommendedMl: number;
+  recommendedGlasses: number;
+  recommendationNote: string;
+  evaluation: HydrationEvaluation;
+  weatherTempC: number | null;
+  isHotWeather: boolean;
+  weatherAllowed: boolean;
+  refreshWeather: () => Promise<void>;
   records: DrinkRecord[];
   settings: HydrationSettings;
   setHeightCm: (val: string) => void;
   setWeightKg: (val: string) => void;
+  setAge: (val: string) => void;
+  setSex: (val: BiologicalSex) => void;
+  setClimate: (val: ClimateType) => void;
+  setProviderLimitMl: (val: string) => void;
   setActivityLevel: (val: ActivityLevel) => void;
   setHealthCondition: (val: HealthCondition) => void;
-  adjustGlasses: (delta: number) => void;
+  setDailyGoalMl: (ml: number) => void;
+  applyRecommendedGoal: () => void;
+  adjustGoalMl: (deltaMl: number) => void;
   logSip: (amountMl?: number, fromBottle?: boolean) => 'sipped' | 'refilled';
+  refillBottle: () => void;
   setTemperaturePreset: (temp: number, label: string, color: string, bg: string) => void;
   toggleSetting: (key: keyof HydrationSettings) => void;
   setBottleName: (name: string) => void;
@@ -117,25 +147,31 @@ const HydrationContext = createContext<HydrationContextValue | null>(null);
 
 export function HydrationProvider({ children }: { children: React.ReactNode }) {
   const mlPerGlass = 240;
-  const bottleCapacity = 750;
+  const bottleCapacity = 500;
 
   const [bottleName, setBottleNameState] = useState('My Lazuli');
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false);
   const [isHydratingStorage, setIsHydratingStorage] = useState(true);
-  const [glasses, setGlasses] = useState(10);
+  const [customGoalMl, setCustomGoalMl] = useState<number | null>(null);
   const [currentIntake, setCurrentIntake] = useState(1200);
-  const [bottleRemaining, setBottleRemaining] = useState(450);
+  const [bottleRemaining, setBottleRemaining] = useState(350);
   const [temperature, setTemperature] = useState(24);
   const [tempLabel, setTempLabel] = useState('Just Right');
   const [tempColor, setTempColor] = useState('#7A4A1E');
   const [tempBg, setTempBg] = useState('#F6E6D5');
   const [lastSipTime, setLastSipTime] = useState('2:10 PM');
-  const [nextReminder] = useState('3:30 PM');
 
   const [heightCm, setHeightCmState] = useState('165');
   const [weightKg, setWeightKgState] = useState('58');
+  const [age, setAgeState] = useState('22');
+  const [sex, setSexState] = useState<BiologicalSex>('female');
+  const [climate, setClimateState] = useState<ClimateType>('hot');
+  const [providerLimitMl, setProviderLimitMlState] = useState('');
   const [activityLevel, setActivityLevelState] = useState<ActivityLevel>('moderate');
   const [healthCondition, setHealthConditionState] = useState<HealthCondition>('none');
+  const [weatherTempC, setWeatherTempC] = useState<number | null>(null);
+  const [isHotWeather, setIsHotWeather] = useState(false);
+  const [weatherAllowed, setWeatherAllowed] = useState(false);
   const [records, setRecords] = useState<DrinkRecord[]>(INITIAL_RECORDS);
 
   const [settings, setSettings] = useState<HydrationSettings>({
@@ -147,7 +183,74 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
     hapticFeedback: true,
   });
 
-  const dailyGoal = glasses * mlPerGlass;
+  const recommendation = useMemo(
+    () =>
+      calculateRecommendedGoal({
+        weightKg,
+        age,
+        sex,
+        activityLevel,
+        climate,
+        healthCondition,
+        providerLimitMl,
+      }),
+    [weightKg, age, sex, activityLevel, climate, healthCondition, providerLimitMl],
+  );
+
+  // Automatically follows recommendation unless user manually overrides My Daily Target
+  const dailyGoal = customGoalMl ?? recommendation.recommendedMl;
+  const glasses = Math.max(1, Math.round(dailyGoal / mlPerGlass));
+
+  const evaluation = useMemo(
+    () =>
+      evaluateHydrationStatus({
+        currentIntake,
+        dailyGoal,
+        records,
+        climate,
+        providerLimitMl,
+      }),
+    [currentIntake, dailyGoal, records, climate, providerLimitMl],
+  );
+
+  const nextReminder = evaluation.nextReminderLabel;
+
+  const refreshWeather = async () => {
+    const res = await fetchLocalWeather();
+    setWeatherAllowed(res.granted);
+    setWeatherTempC(res.tempC);
+    setIsHotWeather(res.isHot);
+    if (res.granted && res.tempC !== null) {
+      const nextClimate: ClimateType =
+        res.tempC >= 30 ? 'hot' : res.tempC >= 22 ? 'warm' : 'temperate';
+      setClimateState(nextClimate);
+    }
+  };
+
+  useEffect(() => {
+    if (!hasCompletedOnboarding) return;
+    refreshWeather().catch(() => {});
+  }, [hasCompletedOnboarding]);
+
+  const saveSmartProfile = (
+    patch: Partial<{
+      age: string;
+      sex: BiologicalSex;
+      climate: ClimateType;
+      providerLimitMl: string;
+      customGoalMl: number | null;
+    }>,
+  ) => {
+    const next = {
+      age,
+      sex,
+      climate,
+      providerLimitMl,
+      customGoalMl,
+      ...patch,
+    };
+    AsyncStorage.setItem(STORAGE_SMART_PROFILE_KEY, JSON.stringify(next)).catch(() => {});
+  };
 
   // Keep iOS Home-Screen Widget synced whenever hydration state changes
   useEffect(() => {
@@ -172,9 +275,10 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
 
     async function bootstrap() {
       try {
-        const [savedDone, savedName] = await Promise.all([
+        const [savedDone, savedName, savedSmart] = await Promise.all([
           AsyncStorage.getItem(STORAGE_ONBOARDING_KEY),
           AsyncStorage.getItem(STORAGE_BOTTLE_NAME_KEY),
+          AsyncStorage.getItem(STORAGE_SMART_PROFILE_KEY),
         ]);
         if (!active) return;
 
@@ -183,6 +287,14 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
         }
         if (savedDone === 'true') {
           setHasCompletedOnboarding(true);
+        }
+        if (savedSmart) {
+          const parsed = JSON.parse(savedSmart);
+          if (parsed.age) setAgeState(parsed.age);
+          if (parsed.sex) setSexState(parsed.sex);
+          if (parsed.climate) setClimateState(parsed.climate);
+          if (parsed.providerLimitMl !== undefined) setProviderLimitMlState(parsed.providerLimitMl);
+          if (parsed.customGoalMl !== undefined) setCustomGoalMl(parsed.customGoalMl);
         }
       } catch {
         // Ignore local storage errors
@@ -198,8 +310,10 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
         setBottleNameState(serverName);
         AsyncStorage.setItem(STORAGE_BOTTLE_NAME_KEY, serverName).catch(() => {});
 
-        setBottleRemaining(p.bottle_remaining ?? 450);
-        setGlasses(p.glasses || Math.max(4, Math.round((p.daily_goal_ml || 2400) / mlPerGlass)));
+        setBottleRemaining(Math.min(bottleCapacity, p.bottle_remaining ?? 350));
+        if (p.daily_goal_ml) {
+          setCustomGoalMl(p.daily_goal_ml);
+        }
         setHeightCmState(p.height_cm || '165');
         setWeightKgState(p.weight_kg || '58');
         setActivityLevelState((p.activity_level as ActivityLevel) || 'moderate');
@@ -221,6 +335,7 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
               id: r.id,
               amountMl: r.amount_ml,
               timeLabel: `Today · ${t}`,
+              timestamp: new Date(r.created_at).getTime(),
               tempC: r.temp_c,
               tempLabel: r.temp_label,
               tempColor: st.color,
@@ -256,25 +371,71 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
 
   const setWeightKg = (val: string) => {
     setWeightKgState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ customGoalMl: null });
     syncProfile({ weightKg: val }).catch(() => {});
+  };
+
+  const setAge = (val: string) => {
+    setAgeState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ age: val, customGoalMl: null });
+  };
+
+  const setSex = (val: BiologicalSex) => {
+    setSexState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ sex: val, customGoalMl: null });
+  };
+
+  const setClimate = (val: ClimateType) => {
+    setClimateState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ climate: val, customGoalMl: null });
+  };
+
+  const setProviderLimitMl = (val: string) => {
+    setProviderLimitMlState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ providerLimitMl: val, customGoalMl: null });
+  };
+
+  const setDailyGoalMl = (ml: number) => {
+    const clamped = Math.min(4500, Math.max(800, Math.round(ml)));
+    setCustomGoalMl(clamped);
+    saveSmartProfile({ customGoalMl: clamped });
+    syncProfile({
+      dailyGoalMl: clamped,
+      glasses: Math.max(1, Math.round(clamped / mlPerGlass)),
+    }).catch(() => {});
+  };
+
+  const applyRecommendedGoal = () => {
+    setCustomGoalMl(null);
+    saveSmartProfile({ customGoalMl: null });
+    syncProfile({
+      glasses: recommendation.recommendedGlasses,
+      dailyGoalMl: recommendation.recommendedMl,
+    }).catch(() => {});
   };
 
   const setActivityLevel = (val: ActivityLevel) => {
     setActivityLevelState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ customGoalMl: null });
     syncProfile({ activityLevel: val }).catch(() => {});
   };
 
   const setHealthCondition = (val: HealthCondition) => {
     setHealthConditionState(val);
+    setCustomGoalMl(null);
+    saveSmartProfile({ customGoalMl: null });
     syncProfile({ healthCondition: val }).catch(() => {});
   };
 
-  const adjustGlasses = (delta: number) => {
-    setGlasses((prev) => {
-      const next = Math.min(20, Math.max(4, prev + delta));
-      syncProfile({ glasses: next, dailyGoalMl: next * mlPerGlass }).catch(() => {});
-      return next;
-    });
+  const adjustGoalMl = (deltaMl: number) => {
+    const next = Math.min(4500, Math.max(800, dailyGoal + deltaMl));
+    setDailyGoalMl(next);
   };
 
   const logSip = (amountMl = 150, fromBottle = false): 'sipped' | 'refilled' => {
@@ -286,18 +447,17 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
 
     const now = new Date();
     const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    const nextRemaining = fromBottle ? Math.max(0, bottleRemaining - amountMl) : bottleRemaining;
+    const nextRemaining = Math.max(0, bottleRemaining - amountMl);
 
     setCurrentIntake((prev) => prev + amountMl);
-    if (fromBottle) {
-      setBottleRemaining(nextRemaining);
-    }
+    setBottleRemaining(nextRemaining);
     setLastSipTime(timeStr);
     setRecords((prev) => [
       {
         id: String(Date.now()),
         amountMl,
         timeLabel: `Today · ${timeStr}`,
+        timestamp: Date.now(),
         tempC: temperature,
         tempLabel,
         tempColor,
@@ -305,6 +465,22 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
       },
       ...prev,
     ]);
+
+    // Adaptively reschedule or pause device reminders after logging
+    if (settings.hydrationReminders && hasCompletedOnboarding) {
+      const nextEval = evaluateHydrationStatus({
+        currentIntake: currentIntake + amountMl,
+        dailyGoal,
+        records: [{ amountMl, timestamp: Date.now() }, ...records],
+        climate,
+        providerLimitMl,
+      });
+      if (nextEval.shouldRemind && nextEval.recommendedIntervalMinutes > 0) {
+        scheduleHydrationReminders(nextEval.recommendedIntervalMinutes).catch(() => {});
+      } else {
+        cancelHydrationReminders().catch(() => {});
+      }
+    }
 
     postSip({
       amountMl,
@@ -314,6 +490,11 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
     }).catch(() => {});
 
     return 'sipped';
+  };
+
+  const refillBottle = () => {
+    setBottleRemaining(bottleCapacity);
+    syncProfile({ bottleRemaining: bottleCapacity }).catch(() => {});
   };
 
   const setTemperaturePreset = (temp: number, label: string, color: string, bg: string) => {
@@ -384,16 +565,35 @@ export function HydrationProvider({ children }: { children: React.ReactNode }) {
         nextReminder,
         heightCm,
         weightKg,
+        age,
+        sex,
+        climate,
+        providerLimitMl,
         activityLevel,
         healthCondition,
+        recommendedMl: recommendation.recommendedMl,
+        recommendedGlasses: recommendation.recommendedGlasses,
+        recommendationNote: recommendation.note,
+        evaluation,
+        weatherTempC,
+        isHotWeather,
+        weatherAllowed,
+        refreshWeather,
         records,
         settings,
         setHeightCm,
         setWeightKg,
+        setAge,
+        setSex,
+        setClimate,
+        setProviderLimitMl,
         setActivityLevel,
         setHealthCondition,
-        adjustGlasses,
+        setDailyGoalMl,
+        applyRecommendedGoal,
+        adjustGoalMl,
         logSip,
+        refillBottle,
         setTemperaturePreset,
         toggleSetting,
         setBottleName,
